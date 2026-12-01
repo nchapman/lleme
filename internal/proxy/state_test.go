@@ -235,6 +235,11 @@ func TestCmdlineMatchesBackend(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "llama-server full path from macOS ps",
+			cmdline:  "/Users/alice/.lleme/bin/llama-current/llama-server\n",
+			expected: true,
+		},
+		{
 			name:     "SwiftLM basename from ps (orphan reap from pre-removal proxies)",
 			cmdline:  "SwiftLM\n",
 			expected: true,
@@ -242,6 +247,11 @@ func TestCmdlineMatchesBackend(t *testing.T) {
 		{
 			name:     "llama-server substring must not false-positive",
 			cmdline:  "MyLlamaServerWrapper\n",
+			expected: false,
+		},
+		{
+			name:     "llama-server in parent dir only must not false-positive",
+			cmdline:  "/opt/llama-server/helper\n",
 			expected: false,
 		},
 		{

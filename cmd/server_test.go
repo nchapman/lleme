@@ -108,3 +108,26 @@ func TestStopServerStaleState(t *testing.T) {
 	_ = stopped
 	_ = err
 }
+
+func TestCommMatchesLleme(t *testing.T) {
+	tests := []struct {
+		name     string
+		comm     string
+		selfExe  string
+		expected bool
+	}{
+		{name: "linux basename", comm: "lleme\n", selfExe: "lleme", expected: true},
+		{name: "macos homebrew full path", comm: "/opt/homebrew/bin/lleme\n", selfExe: "lleme", expected: true},
+		{name: "macos dev build full path", comm: "/Users/alice/Code/lleme/lleme-dev\n", selfExe: "lleme-dev", expected: true},
+		{name: "unrelated binary under lleme dir", comm: "/Users/alice/.lleme/bin/helper\n", selfExe: "lleme", expected: false},
+		{name: "substring mismatch", comm: "/usr/bin/not-lleme\n", selfExe: "lleme", expected: false},
+		{name: "empty output", comm: "   \n", selfExe: "lleme", expected: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := commMatchesLleme(tt.comm, tt.selfExe); got != tt.expected {
+				t.Errorf("commMatchesLleme(%q, %q) = %v, want %v", tt.comm, tt.selfExe, got, tt.expected)
+			}
+		})
+	}
+}

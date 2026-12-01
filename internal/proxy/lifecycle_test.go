@@ -334,17 +334,22 @@ func TestGetOrLoadBackendStartupFailure(t *testing.T) {
 	writeFakeModel(t, home, "testuser", "alpha", "Q4_K_M")
 
 	// This runtime's child exits immediately (port 1 is unbindable), so the
-	// manager must surface a startup failure rather than hang.
+	// manager must surface a startup failure promptly rather than waiting out
+	// the full StartupTimeout.
 	old := newLlamaRuntime
 	newLlamaRuntime = func(*config.Config) Runtime { return brokenRuntime{} }
 	t.Cleanup(func() { newLlamaRuntime = old })
 
 	cfg := DefaultConfig()
-	cfg.StartupTimeout = 2 * time.Second
+	cfg.StartupTimeout = 10 * time.Second
 	m := NewModelManager(cfg, &config.Config{})
 
+	start := time.Now()
 	if _, err := m.GetOrLoadBackend("testuser/alpha", nil); err == nil {
 		t.Fatal("expected startup error for backend that never becomes healthy")
+	}
+	if elapsed := time.Since(start); elapsed >= 3*time.Second {
+		t.Errorf("startup failure took %v, want fast exit detection well under StartupTimeout (%v)", elapsed, cfg.StartupTimeout)
 	}
 	if m.LoadedCount() != 0 {
 		t.Errorf("LoadedCount = %d, want 0 after failed start", m.LoadedCount())

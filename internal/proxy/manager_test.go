@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -8,6 +10,40 @@ import (
 
 	"github.com/nchapman/lleme/internal/config"
 )
+
+func TestLlamaBuildArgsDefaults(t *testing.T) {
+	t.Setenv("LLEME_HOME", t.TempDir())
+	rt := NewLlamaRuntime(&config.Config{})
+	backend := &Backend{
+		ModelName: "user/repo:Q4_K_M",
+		ModelPath: "/nonexistent/model.gguf",
+		Port:      49152,
+	}
+
+	args := rt.BuildArgs(backend, "127.0.0.1")
+
+	if !slices.Contains(args, "--no-ui") {
+		t.Errorf("Expected --no-ui in args, got: %v", args)
+	}
+	if slices.Contains(args, "--no-webui") {
+		t.Errorf("Expected deprecated --no-webui to be omitted, got: %v", args)
+	}
+	if slices.Contains(args, "--embeddings") {
+		t.Errorf("Expected --embeddings to be omitted by default, got: %v", args)
+	}
+
+	// Explicit backend option enables --embeddings on demand (e.g. /v1/embeddings).
+	embdBackend := &Backend{
+		ModelName: "user/embed:Q4_K_M",
+		ModelPath: "/nonexistent/embed.gguf",
+		Port:      49153,
+		Options:   map[string]any{"embeddings": true},
+	}
+	embdArgs := rt.BuildArgs(embdBackend, "127.0.0.1")
+	if !slices.Contains(embdArgs, "--embeddings") {
+		t.Errorf("Expected --embeddings when requested via backend options, got: %v", embdArgs)
+	}
+}
 
 func TestLlamaBuildArgsTranslatesLegacyMlock(t *testing.T) {
 	t.Setenv("LLEME_HOME", t.TempDir())
@@ -60,6 +96,66 @@ func TestTranslateLegacyOptions(t *testing.T) {
 		{
 			name:     "non-bool mlock still dropped",
 			in:       map[string]any{"mlock": "true"},
+			expected: map[string]any{},
+		},
+		{
+			name:     "legacy no-mmap true becomes load-mode none",
+			in:       map[string]any{"no-mmap": true},
+			expected: map[string]any{"load-mode": "none"},
+		},
+		{
+			name:     "legacy snake_case no_mmap true becomes load-mode none",
+			in:       map[string]any{"no_mmap": true},
+			expected: map[string]any{"load-mode": "none"},
+		},
+		{
+			name:     "legacy mmap false becomes load-mode none",
+			in:       map[string]any{"mmap": false},
+			expected: map[string]any{"load-mode": "none"},
+		},
+		{
+			name:     "legacy mmap true becomes load-mode mmap",
+			in:       map[string]any{"mmap": true},
+			expected: map[string]any{"load-mode": "mmap"},
+		},
+		{
+			name:     "legacy mmap true and mlock true becomes load-mode mmap+mlock",
+			in:       map[string]any{"mmap": true, "mlock": true},
+			expected: map[string]any{"load-mode": "mmap+mlock"},
+		},
+		{
+			name:     "legacy no-mmap true and mlock true becomes load-mode mlock",
+			in:       map[string]any{"no-mmap": true, "mlock": true},
+			expected: map[string]any{"load-mode": "mlock"},
+		},
+		{
+			name:     "legacy direct-io true becomes load-mode dio",
+			in:       map[string]any{"direct-io": true},
+			expected: map[string]any{"load-mode": "dio"},
+		},
+		{
+			name:     "legacy snake_case direct_io true becomes load-mode dio",
+			in:       map[string]any{"direct_io": true},
+			expected: map[string]any{"load-mode": "dio"},
+		},
+		{
+			name:     "legacy no-direct-io dropped without adding load-mode",
+			in:       map[string]any{"no-direct-io": true},
+			expected: map[string]any{},
+		},
+		{
+			name:     "explicit load-mode wins over legacy no-mmap and direct-io",
+			in:       map[string]any{"no-mmap": true, "direct-io": true, "load-mode": "auto"},
+			expected: map[string]any{"load-mode": "auto"},
+		},
+		{
+			name:     "removed defrag-thold dropped",
+			in:       map[string]any{"defrag-thold": 0.1, "ctx-size": 4096},
+			expected: map[string]any{"ctx-size": 4096},
+		},
+		{
+			name:     "removed snake_case defrag_thold dropped",
+			in:       map[string]any{"defrag_thold": 0.1},
 			expected: map[string]any{},
 		},
 		{
@@ -294,11 +390,67 @@ func TestOptionsChangedPerRuntime(t *testing.T) {
 		t.Error("llama: turbo-kv is not a llama option; should not trigger a reload")
 	}
 
-	// Symmetric check: flash-attn matters to llama.
+	// Symmetric check: flash-attn and embeddings matter to llama.
 	cur = map[string]any{"flash-attn": "auto"}
 	next = map[string]any{"flash-attn": "on"}
 	if !optionsChanged(NewLlamaRuntime(nil), cur, next) {
 		t.Error("llama: flash-attn change should trigger a reload")
+	}
+
+	if !optionsChanged(NewLlamaRuntime(nil), map[string]any{"ctx-size": 4096}, map[string]any{"ctx-size": 4096, "embeddings": true}) {
+		t.Error("llama: enabling embeddings should trigger a reload")
+	}
+}
+
+func TestHasStartupError(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{
+			name:    "normal startup log",
+			content: "0.00.001 I srv server_run_i: model loaded\n0.00.002 I srv server_on_li: listening on http://127.0.0.1:49152\n",
+			want:    false,
+		},
+		{
+			name:    "error and failed",
+			content: "E llama_model_load: error loading model: failed to load model\n",
+			want:    true,
+		},
+		{
+			name:    "could not load model",
+			content: "could not load model from disk\n",
+			want:    true,
+		},
+		{
+			name:    "invalid CLI argument",
+			content: "error: invalid argument: --defrag-thold\n",
+			want:    true,
+		},
+		{
+			name:    "invalid option value",
+			content: "error while handling argument \"--load-mode\": invalid value\n",
+			want:    true,
+		},
+		{
+			name:    "exiting due to model loading error",
+			content: "0.00.038 E srv server_run_i: exiting due to model loading error\n",
+			want:    true,
+		},
+	}
+
+	dir := t.TempDir()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(dir, strings.ReplaceAll(tt.name, " ", "_")+".log")
+			if err := os.WriteFile(path, []byte(tt.content), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if got := hasStartupError(path); got != tt.want {
+				t.Errorf("hasStartupError() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 

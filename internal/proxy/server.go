@@ -377,12 +377,14 @@ func copyResponseHeaders(w http.ResponseWriter, resp *http.Response, streaming b
 
 // handleCompletions proxies completion requests to the appropriate backend
 func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
-	s.proxyToBackend(w, r, "/v1/completions")
+	s.proxyToBackend(w, r, "/v1/completions", nil)
 }
 
-// handleEmbeddings proxies embedding requests to the appropriate backend
+// handleEmbeddings proxies embedding requests to the appropriate backend,
+// requesting --embeddings on demand so chat models don't incur embedding-mode
+// batch limits and extra output buffer allocations.
 func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
-	s.proxyToBackend(w, r, "/v1/embeddings")
+	s.proxyToBackend(w, r, "/v1/embeddings", map[string]any{"embeddings": true})
 }
 
 // handleAnthropicMessages translates an Anthropic /v1/messages request into
@@ -603,7 +605,7 @@ func (s *Server) writeAnthropicTranslationError(w http.ResponseWriter, requestID
 
 // proxyToBackend handles the common logic of extracting model and proxying
 // an OpenAI-style request verbatim to the resolved backend.
-func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path string) {
+func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path string, options map[string]any) {
 	body, ok := s.readOpenAIBody(w, r)
 	if !ok {
 		return
@@ -613,9 +615,9 @@ func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 
-	// Get or load the backend (no options override for chat endpoint).
+	// Get or load the backend.
 	// GetOrLoadBackend reserves the backend via AcquireRequest; we release on return.
-	backend, err := s.manager.GetOrLoadBackend(modelName, nil)
+	backend, err := s.manager.GetOrLoadBackend(modelName, options)
 	if err != nil {
 		s.handleModelError(w, err)
 		return

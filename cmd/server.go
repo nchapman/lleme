@@ -242,25 +242,36 @@ func findProcessOnPort(port int) int {
 }
 
 // isLlemeProcess reports whether the given PID belongs to a lleme binary.
-// Matches the executable name exactly (comm=) rather than substring-matching
+// Matches the executable basename exactly rather than substring-matching
 // the full args, so a recycled PID running e.g. "tail -f .../lleme/logs/..."
 // isn't mistaken for the server. Accepts the installed name ("lleme") or the
 // basename of this running executable, so dev builds can stop their own
-// daemons. Mirrors the exact-match discipline of cmdlineMatchesBackend in
-// internal/proxy/state.go.
+// daemons. Mirrors cmdlineMatchesBackend in internal/proxy/state.go.
 func isLlemeProcess(pid int) bool {
 	out, err := exec.Command("ps", "-p", fmt.Sprintf("%d", pid), "-o", "comm=").Output()
 	if err != nil {
 		return false
 	}
-	comm := strings.TrimSpace(string(out))
-	if comm == "lleme" {
+	exeName := ""
+	if exe, err := os.Executable(); err == nil {
+		exeName = filepath.Base(exe)
+	}
+	return commMatchesLleme(string(out), exeName)
+}
+
+// commMatchesLleme checks `ps -o comm=` output against "lleme" or the
+// current executable's basename. On Linux `comm=` is already a basename;
+// on macOS it is the full executable path (e.g. "/opt/homebrew/bin/lleme").
+func commMatchesLleme(commOutput, selfExeName string) bool {
+	trimmed := strings.TrimSpace(commOutput)
+	if trimmed == "" {
+		return false
+	}
+	base := filepath.Base(trimmed)
+	if base == "lleme" {
 		return true
 	}
-	if exe, err := os.Executable(); err == nil {
-		return comm == filepath.Base(exe)
-	}
-	return false
+	return selfExeName != "" && base == selfExeName
 }
 
 func startServerForeground() {

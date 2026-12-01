@@ -321,12 +321,18 @@ func (m *ModelManager) shutdownBackend(modelName string, backend *Backend) error
 	if proc := backend.GetProcess(); proc != nil {
 		proc.Signal(syscall.SIGTERM)
 
-		// Wait for graceful exit (up to 5 seconds)
-		done := make(chan struct{})
-		go func() {
-			proc.Wait()
-			close(done)
-		}()
+		// Wait for graceful exit (up to 5 seconds). Use the single reaper
+		// channel owned by startBackend when present to avoid a concurrent
+		// double-Wait on the same PID.
+		done := backend.ExitChan()
+		if done == nil {
+			ch := make(chan struct{})
+			go func() {
+				proc.Wait()
+				close(ch)
+			}()
+			done = ch
+		}
 
 		select {
 		case <-done:
@@ -334,7 +340,7 @@ func (m *ModelManager) shutdownBackend(modelName string, backend *Backend) error
 		case <-time.After(5 * time.Second):
 			// Force kill
 			proc.Kill()
-			proc.Wait()
+			<-done
 		}
 	}
 
@@ -411,12 +417,12 @@ func (m *ModelManager) Resolver() *ModelResolver {
 
 // startBackend starts the server process for a backend via its Runtime.
 func (m *ModelManager) startBackend(backend *Backend) {
-	defer func() {
-		// Ensure ReadyChan is closed even on error
-		if backend.GetStatus() != BackendReady {
-			backend.CloseReadyChan()
-		}
-	}()
+	fail := func() {
+		backend.SetStatus(BackendStopped)
+		backend.CloseLogWriter()
+		m.cleanupFailedBackend(backend)
+		backend.CloseReadyChan()
+	}
 
 	rt := backend.Runtime
 	serverPath := rt.BinaryPath()
@@ -429,7 +435,7 @@ func (m *ModelManager) startBackend(backend *Backend) {
 	// Create rotating log writer for this backend
 	logWriter, err := logs.NewRotatingWriter(logs.BackendLogPath(backend.ModelName))
 	if err != nil {
-		backend.SetStatus(BackendStopped)
+		fail()
 		return
 	}
 	backend.SetLogWriter(logWriter)
@@ -438,30 +444,64 @@ func (m *ModelManager) startBackend(backend *Backend) {
 	cmd.Stderr = logWriter
 
 	if err := cmd.Start(); err != nil {
-		backend.CloseLogWriter()
-		backend.SetStatus(BackendStopped)
+		fail()
 		return
 	}
 
+	exitChan := make(chan struct{})
+	backend.SetExitChan(exitChan)
 	backend.SetProcess(cmd.Process)
+	go func() {
+		_ = cmd.Wait()
+		close(exitChan)
+	}()
 
 	// Wait for server to be ready
 	if err := m.waitForReady(backend); err != nil {
-		backend.SetStatus(BackendStopped)
-		cmd.Process.Kill()
-		backend.CloseLogWriter()
+		logs.Warn("Backend failed to start", "model", backend.ModelName, "error", err)
+		_ = cmd.Process.Kill()
+		<-exitChan
+		fail()
 		return
 	}
 
-	backend.SetStatus(BackendReady)
+	// Only transition to ready if this backend wasn't already stopped/replaced
+	// (e.g. concurrent StartupTimeout firing just as /health turned 200).
+	m.mu.RLock()
+	stillCurrent := m.backends[backend.ModelName] == backend && backend.GetStatus() == BackendStarting
+	if stillCurrent {
+		backend.SetStatus(BackendReady)
+	}
+	callback := m.onStateChange
+	m.mu.RUnlock()
+
+	if !stillCurrent {
+		backend.CloseReadyChan()
+		return
+	}
 	backend.CloseReadyChan()
 
 	logs.Info("Model loaded", "model", backend.ModelName, "port", backend.Port)
 
 	// Notify state change for persistence
-	m.mu.RLock()
-	callback := m.onStateChange
-	m.mu.RUnlock()
+	if callback != nil {
+		callback()
+	}
+}
+
+// cleanupFailedBackend removes a backend that failed to start from the manager
+// and releases its allocated port, guarding against clobbering a replacement
+// or double-releasing after a concurrent StopBackend.
+func (m *ModelManager) cleanupFailedBackend(backend *Backend) {
+	m.mu.Lock()
+	var callback func()
+	if current, ok := m.backends[backend.ModelName]; ok && current == backend {
+		m.portAllocator.Release(backend.Port)
+		delete(m.backends, backend.ModelName)
+		m.removeLRU(backend.ModelName)
+		callback = m.onStateChange
+	}
+	m.mu.Unlock()
 	if callback != nil {
 		callback()
 	}
@@ -473,8 +513,15 @@ func (m *ModelManager) waitForReady(backend *Backend) error {
 
 	logPath := logs.BackendLogPath(backend.ModelName)
 	deadline := time.Now().Add(m.config.StartupTimeout)
+	exitChan := backend.ExitChan()
 
 	for time.Now().Before(deadline) {
+		select {
+		case <-exitChan:
+			return fmt.Errorf("server exited during startup (check %s)", logPath)
+		default:
+		}
+
 		// Try health check
 		resp, err := client.Get(healthURL)
 		if err == nil {
@@ -489,7 +536,11 @@ func (m *ModelManager) waitForReady(backend *Backend) error {
 			return fmt.Errorf("server startup failed (check %s)", logPath)
 		}
 
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-exitChan:
+			return fmt.Errorf("server exited during startup (check %s)", logPath)
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 
 	return fmt.Errorf("server did not become ready within %v", m.config.StartupTimeout)

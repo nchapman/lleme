@@ -23,6 +23,8 @@ var versionCmd = &cobra.Command{
 			backend := "CPU"
 			if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
 				backend = "Metal"
+			} else if llama.HasVulkanSupport() {
+				backend = "Vulkan"
 			}
 			fmt.Printf("%s (%s)\n", ui.LlamaCppCredit(installed.TagName), backend)
 		} else {

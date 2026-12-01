@@ -51,6 +51,7 @@ type Backend struct {
 	Status       BackendStatus  // Current status
 	ReadyChan    chan struct{}  // Closed when backend is ready (for request coalescing)
 	readyOnce    sync.Once      // Ensures ReadyChan is closed exactly once
+	exitChan     chan struct{}  // Closed when the spawned process exits (reaped once by startBackend)
 	Options      map[string]any // Runtime options passed at load time (override config)
 	inFlight     int            // In-flight request count; prevents idle/LRU eviction while > 0
 }
@@ -161,6 +162,21 @@ func (b *Backend) SetProcess(p *os.Process) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.Process = p
+}
+
+// SetExitChan assigns the channel closed when the backend process exits.
+func (b *Backend) SetExitChan(ch chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.exitChan = ch
+}
+
+// ExitChan returns the channel closed when the backend process exits, or nil
+// if the backend was not started through startBackend.
+func (b *Backend) ExitChan() <-chan struct{} {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.exitChan
 }
 
 // Config holds proxy configuration
