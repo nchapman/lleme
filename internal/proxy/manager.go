@@ -64,7 +64,19 @@ func (m *ModelManager) SetStateChangeCallback(fn func()) {
 // On success, the returned backend has been reserved via AcquireRequest under m.mu,
 // so idle-eviction and LRU-eviction cannot tear it down while the caller uses it.
 // Callers MUST call backend.ReleaseRequest() when done (typically via defer).
-func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]any) (*Backend, error) { //nolint:gocognit,cyclop // TODO: refactor after adding integration tests for locking behavior
+func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]any) (*Backend, error) {
+	return m.getOrLoadBackend(modelQuery, options, false)
+}
+
+// GetOrLoadBackendWithOverrides is like GetOrLoadBackend but treats options as
+// additive overrides: when a reload is required they are merged over the
+// options the model is currently loaded with, preserving per-load settings
+// (ctx-size, gpu-layers, ...) chosen by earlier callers such as /api/run.
+func (m *ModelManager) GetOrLoadBackendWithOverrides(modelQuery string, overrides map[string]any) (*Backend, error) {
+	return m.getOrLoadBackend(modelQuery, overrides, true)
+}
+
+func (m *ModelManager) getOrLoadBackend(modelQuery string, options map[string]any, additive bool) (*Backend, error) { //nolint:gocognit,cyclop // TODO: refactor after adding integration tests for locking behavior
 	// First, resolve the model name
 	result, err := m.resolver.Resolve(modelQuery)
 	if err != nil {
@@ -109,8 +121,20 @@ func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]an
 	if exists {
 		switch status := backend.GetStatus(); status {
 		case BackendReady:
+			// Additive overrides are merged over the current load options
+			// before comparing, so keys the caller never sends do not look
+			// like removals and trigger a reload on every request.
+			if additive {
+				options = mergeOptions(backend.Options, options)
+			}
 			// Check if options changed - if so, reload the model
 			if optionsChanged(backend.Runtime, backend.Options, options) {
+				// Never tear down a backend that is serving requests; the
+				// caller gets a busy error and can retry once it is idle.
+				if backend.InFlight() > 0 {
+					m.mu.Unlock()
+					return nil, fmt.Errorf("%w: cannot reload %s with new options", ErrBackendBusy, modelName)
+				}
 				// Mark as stopping to prevent race conditions
 				backend.SetStatus(BackendStopping)
 				m.mu.Unlock()
@@ -135,7 +159,7 @@ func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]an
 			if backend.GetStatus() != BackendReady {
 				return nil, fmt.Errorf("backend failed to start")
 			}
-			return m.finalizeReadyBackend(modelQuery, modelName, backend, options)
+			return m.finalizeReadyBackend(modelQuery, modelName, backend, options, additive)
 		}
 	}
 
@@ -205,7 +229,7 @@ func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]an
 		if backend.GetStatus() != BackendReady {
 			return nil, fmt.Errorf("backend failed to start")
 		}
-		return m.finalizeReadyBackend(modelQuery, modelName, backend, options)
+		return m.finalizeReadyBackend(modelQuery, modelName, backend, options, additive)
 	case <-time.After(m.config.StartupTimeout):
 		m.StopBackend(modelName)
 		return nil, fmt.Errorf("backend startup timeout after %v", m.config.StartupTimeout)
@@ -216,20 +240,31 @@ func (m *ModelManager) GetOrLoadBackend(modelQuery string, options map[string]an
 // registered under modelName, updates LRU, and reserves it for the caller's
 // request. Returns a fresh GetOrLoadBackend call if options changed or the
 // backend was replaced/evicted between startup and finalization.
-func (m *ModelManager) finalizeReadyBackend(modelQuery, modelName string, backend *Backend, options map[string]any) (*Backend, error) {
+func (m *ModelManager) finalizeReadyBackend(modelQuery, modelName string, backend *Backend, options map[string]any, additive bool) (*Backend, error) {
 	m.mu.Lock()
 	current, ok := m.backends[modelName]
-	if !ok || current != backend {
-		// Evicted or replaced during handoff; retry from scratch.
+	if !ok || current != backend || backend.GetStatus() != BackendReady {
+		// Evicted, replaced, or already stopping during handoff; retry from
+		// scratch so a stopping backend is never handed out for a request.
 		m.mu.Unlock()
-		return m.GetOrLoadBackend(modelQuery, options)
+		return m.getOrLoadBackend(modelQuery, options, additive)
+	}
+	if additive {
+		options = mergeOptions(backend.Options, options)
 	}
 	if optionsChanged(backend.Runtime, backend.Options, options) {
+		if backend.InFlight() > 0 {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: cannot reload %s with new options", ErrBackendBusy, modelName)
+		}
+		// Mark stopping under the lock so a concurrent reuse branch cannot
+		// acquire the backend between the busy check and StopBackend.
+		backend.SetStatus(BackendStopping)
 		m.mu.Unlock()
 		if err := m.StopBackend(modelName); err != nil {
 			return nil, fmt.Errorf("reload with new options: %w", err)
 		}
-		return m.GetOrLoadBackend(modelQuery, options)
+		return m.getOrLoadBackend(modelQuery, options, additive)
 	}
 	m.updateLRU(modelName)
 	backend.AcquireRequest()
@@ -274,7 +309,8 @@ func (m *ModelManager) ListBackends() []BackendInfo {
 	return infos
 }
 
-// ErrBackendBusy is returned by StopIfIdle when the backend has in-flight requests.
+// ErrBackendBusy is returned when an operation would tear down a backend
+// that has in-flight requests (StopIfIdle, or an options-change reload).
 var ErrBackendBusy = fmt.Errorf("backend busy with in-flight requests")
 
 // StopIfIdle stops a backend only if it has no in-flight requests. Returns
@@ -344,14 +380,18 @@ func (m *ModelManager) shutdownBackend(modelName string, backend *Backend) error
 		}
 	}
 
-	// Cleanup
+	// Cleanup. The port is released exactly once per backend regardless of
+	// which cleanup path wins; the entry and LRU slot are only dropped if
+	// this backend still owns them, so a replacement is never clobbered.
+	m.releaseBackendPort(backend)
 	m.mu.Lock()
 	backend.SetStatus(BackendStopped)
 	backend.CloseReadyChan()
 	backend.CloseLogWriter()
-	m.portAllocator.Release(backend.Port)
-	delete(m.backends, modelName)
-	m.removeLRU(modelName)
+	if m.backends[modelName] == backend {
+		delete(m.backends, modelName)
+		m.removeLRU(modelName)
+	}
 	callback := m.onStateChange
 	m.mu.Unlock()
 
@@ -493,10 +533,10 @@ func (m *ModelManager) startBackend(backend *Backend) {
 // and releases its allocated port, guarding against clobbering a replacement
 // or double-releasing after a concurrent StopBackend.
 func (m *ModelManager) cleanupFailedBackend(backend *Backend) {
+	m.releaseBackendPort(backend)
 	m.mu.Lock()
 	var callback func()
 	if current, ok := m.backends[backend.ModelName]; ok && current == backend {
-		m.portAllocator.Release(backend.Port)
 		delete(m.backends, backend.ModelName)
 		m.removeLRU(backend.ModelName)
 		callback = m.onStateChange
@@ -600,6 +640,26 @@ func (e *ModelNotFoundError) Error() string {
 		return fmt.Sprintf("no model matches '%s'. Did you mean: %v", e.Query, e.Suggestions)
 	}
 	return fmt.Sprintf("no model matches '%s'", e.Query)
+}
+
+// releaseBackendPort frees the backend's port reservation exactly once, no
+// matter how many cleanup paths (shutdownBackend, cleanupFailedBackend) race
+// to clean it up or whether a replacement already owns the map entry.
+func (m *ModelManager) releaseBackendPort(b *Backend) {
+	b.portReleaseOnce.Do(func() { m.portAllocator.Release(b.Port) })
+}
+
+// mergeOptions returns a new map with every key of base overridden by over.
+// Neither input is mutated.
+func mergeOptions(base, over map[string]any) map[string]any {
+	merged := make(map[string]any, len(base)+len(over))
+	for k, v := range base {
+		merged[k] = v
+	}
+	for k, v := range over {
+		merged[k] = v
+	}
+	return merged
 }
 
 // optionsChanged returns true if the new options differ from the current options.

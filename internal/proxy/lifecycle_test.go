@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -64,7 +65,7 @@ func (fakeRuntime) HFAppName() string          { return "llama.cpp" }
 func (fakeRuntime) WorkingDir() string         { return "" }
 func (fakeRuntime) IsStartupError(string) bool { return false }
 func (fakeRuntime) SignificantOptions() []string {
-	return []string{"ctx-size"}
+	return []string{"ctx-size", "embeddings"}
 }
 
 func (fakeRuntime) BinaryPath() string {
@@ -200,6 +201,135 @@ func TestBackendOptionsReload(t *testing.T) {
 	b3.ReleaseRequest()
 	if b3.PID() != pid {
 		t.Error("backend restarted although significant options were unchanged")
+	}
+}
+
+func TestBackendReloadBlockedByInFlight(t *testing.T) {
+	m := newLifecycleManager(t, 3)
+	t.Cleanup(func() { _ = m.StopAllBackends() })
+
+	b1 := mustLoad(t, m, "testuser/alpha", map[string]any{"ctx-size": 100})
+
+	// A reload for changed options must not SIGTERM a backend that is
+	// serving an in-flight request; the new request fails with busy.
+	if _, err := m.GetOrLoadBackend("testuser/alpha", map[string]any{"ctx-size": 200}); !errors.Is(err, ErrBackendBusy) {
+		t.Fatalf("err = %v, want ErrBackendBusy", err)
+	}
+	if _, err := m.GetOrLoadBackendWithOverrides("testuser/alpha", map[string]any{"embeddings": true}); !errors.Is(err, ErrBackendBusy) {
+		t.Fatalf("overrides err = %v, want ErrBackendBusy", err)
+	}
+	if m.GetBackend("testuser/alpha:Q4_K_M") != b1 || b1.GetStatus() != BackendReady {
+		t.Fatal("busy backend was stopped or replaced")
+	}
+	if !processAlive(b1.PID()) {
+		t.Fatal("busy backend process was killed")
+	}
+
+	// Once idle, the same reload proceeds.
+	b1.ReleaseRequest()
+	b2 := mustLoad(t, m, "testuser/alpha", map[string]any{"ctx-size": 200})
+	b2.ReleaseRequest()
+	if b2.PID() == b1.PID() {
+		t.Error("reload after idle did not restart the backend")
+	}
+}
+
+func TestOverridesReloadPreservesLoadOptions(t *testing.T) {
+	m := newLifecycleManager(t, 3)
+	t.Cleanup(func() { _ = m.StopAllBackends() })
+
+	b1 := mustLoad(t, m, "testuser/alpha", map[string]any{"ctx-size": 100})
+	oldPID := b1.PID()
+	b1.ReleaseRequest()
+
+	// Embeddings-style additive overrides must reload with the new flag
+	// merged over the options the model was loaded with, not replace them.
+	b2, err := m.GetOrLoadBackendWithOverrides("testuser/alpha", map[string]any{"embeddings": true})
+	if err != nil {
+		t.Fatalf("GetOrLoadBackendWithOverrides: %v", err)
+	}
+	if b2.PID() == oldPID {
+		t.Error("backend was not restarted for embeddings override")
+	}
+	if got := b2.Options["ctx-size"]; got != 100 {
+		t.Errorf("ctx-size = %v, want 100 preserved from original load", got)
+	}
+	if got := b2.Options["embeddings"]; got != true {
+		t.Errorf("embeddings = %v, want true", got)
+	}
+	if _, ok := b1.Options["embeddings"]; ok {
+		t.Error("merge mutated the original backend's options map")
+	}
+
+	b2.ReleaseRequest()
+
+	// A plain chat request (nil options) reuses the merged backend.
+	b3 := mustLoad(t, m, "testuser/alpha", nil)
+	b3.ReleaseRequest()
+	if b3 != b2 {
+		t.Error("nil-options request reloaded instead of reusing")
+	}
+
+	// A second identical overrides request must also reuse, not reload:
+	// the merged options already satisfy the overrides.
+	b4, err := m.GetOrLoadBackendWithOverrides("testuser/alpha", map[string]any{"embeddings": true})
+	if err != nil {
+		t.Fatalf("second GetOrLoadBackendWithOverrides: %v", err)
+	}
+	b4.ReleaseRequest()
+	if b4 != b2 {
+		t.Error("repeated identical overrides reloaded the backend")
+	}
+}
+
+func TestShutdownDoesNotClobberReplacement(t *testing.T) {
+	// Both race orderings between cleanupFailedBackend / entry overwrite and
+	// a concurrent StopBackend's shutdownBackend must leave the replacement
+	// intact and release the old backend's port exactly once.
+	for _, order := range []string{"cleanup-first", "overwrite-first"} {
+		t.Run(order, func(t *testing.T) {
+			m := newLifecycleManager(t, 3)
+			t.Cleanup(func() { _ = m.StopAllBackends() })
+
+			b1 := mustLoad(t, m, "testuser/alpha", nil)
+			b1.ReleaseRequest()
+			name := b1.ModelName
+
+			if order == "cleanup-first" {
+				m.cleanupFailedBackend(b1)
+			}
+			// A replacement takes the slot while b1's shutdown is pending.
+			p2, err := m.portAllocator.Allocate()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b2 := &Backend{ModelName: name, Port: p2, Status: BackendReady, ReadyChan: make(chan struct{})}
+			m.mu.Lock()
+			m.backends[name] = b2
+			m.lruOrder = append([]string{name}, m.lruOrder...)
+			m.mu.Unlock()
+
+			if err := m.shutdownBackend(name, b1); err != nil {
+				t.Fatalf("shutdownBackend: %v", err)
+			}
+
+			m.mu.Lock()
+			current := m.backends[name]
+			m.mu.Unlock()
+			if current != b2 {
+				t.Fatal("shutdown deleted the replacement backend")
+			}
+			m.portAllocator.mu.Lock()
+			reserved := m.portAllocator.inUse[p2]
+			oldReleased := !m.portAllocator.inUse[b1.Port]
+			m.portAllocator.mu.Unlock()
+			if !reserved {
+				t.Error("shutdown released a port owned by the replacement")
+			}
+			if !oldReleased {
+				t.Error("shutdown leaked the stopped backend's port")
+			}
+		})
 	}
 }
 
