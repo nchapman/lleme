@@ -5,6 +5,9 @@ lleme
 *.test
 *.out
 
+# Pi harness artifacts (review reports)
+.pi/
+
 # Dependency directories
 vendor/
 
