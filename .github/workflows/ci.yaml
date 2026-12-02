@@ -70,4 +70,4 @@ jobs:
         with:
           # Pinned so CI matches local `make lint` (brew golangci-lint).
           # Bump together when upgrading locally.
-          version: v2.13.2
+          version: v2.14.0
