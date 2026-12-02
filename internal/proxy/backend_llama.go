@@ -40,8 +40,7 @@ func (r *LlamaRuntime) BuildArgs(backend *Backend, host string) []string {
 		"--model", backend.ModelPath,
 		"--host", host,
 		"--port", fmt.Sprintf("%d", backend.Port),
-		"--embeddings", // Enable /v1/embeddings endpoint
-		"--no-webui",   // Disable built-in web UI (lleme is a proxy)
+		"--no-ui", // Disable built-in web UI (lleme serves its own)
 	}
 
 	// Check for mmproj file (vision model support)
@@ -86,23 +85,69 @@ func (r *LlamaRuntime) SignificantOptions() []string {
 		"load-mode",
 		"cache-type-k",
 		"cache-type-v",
+		"embeddings",
 	}
 }
 
-// translateLegacyOptions rewrites options for flags llama.cpp has removed.
-// --mlock was replaced by --load-mode (auto, none, mmap, mlock, mmap+mlock,
-// dio); legacy mlock: true configs become load-mode: mlock unless the user
-// set load-mode explicitly (in either kebab- or snake_case). The mlock key
-// is always dropped so --mlock is never passed to current llama-server builds.
+// translateLegacyOptions rewrites or drops options for flags llama.cpp has
+// removed so older user configs keep starting cleanly:
+//   - --mlock, --mmap, --no-mmap, --direct-io, --no-direct-io were replaced
+//     by --load-mode (auto, none, mmap, mlock, mmap+mlock, dio) in v0.4.1.
+//   - --defrag-thold was removed in v1.0.0.
+//
+// An explicit load-mode / load_mode always wins; legacy keys are always
+// dropped so removed flags are never passed to current llama-server builds.
 func translateLegacyOptions(opts map[string]any) {
-	if mlock, ok := opts["mlock"].(bool); ok && mlock {
-		_, hasKebab := opts["load-mode"]
-		_, hasSnake := opts["load_mode"]
-		if !hasKebab && !hasSnake {
+	_, hasKebab := opts["load-mode"]
+	_, hasSnake := opts["load_mode"]
+	if !hasKebab && !hasSnake {
+		mlockVal, _ := boolOpt(opts, "mlock")
+		mmapVal, hasMmap := boolOpt(opts, "mmap")
+		noMmapVal, _ := boolOpt(opts, "no-mmap", "no_mmap")
+		dioVal, _ := boolOpt(opts, "direct-io", "direct_io")
+
+		mmapEnabled := hasMmap && mmapVal && !noMmapVal
+		mmapDisabled := noMmapVal || (hasMmap && !mmapVal)
+
+		switch {
+		case mlockVal && mmapEnabled:
+			opts["load-mode"] = "mmap+mlock"
+		case mlockVal:
 			opts["load-mode"] = "mlock"
+		case dioVal:
+			opts["load-mode"] = "dio"
+		case mmapDisabled:
+			opts["load-mode"] = "none"
+		case mmapEnabled:
+			opts["load-mode"] = "mmap"
 		}
 	}
-	delete(opts, "mlock")
+
+	for _, legacyKey := range []string{
+		"mlock",
+		"mmap",
+		"no-mmap",
+		"no_mmap",
+		"direct-io",
+		"direct_io",
+		"no-direct-io",
+		"no_direct_io",
+		"defrag-thold",
+		"defrag_thold",
+	} {
+		delete(opts, legacyKey)
+	}
+}
+
+func boolOpt(opts map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		if raw, ok := opts[k]; ok {
+			if b, isBool := raw.(bool); isBool {
+				return b, true
+			}
+		}
+	}
+	return false, false
 }
 
 // findMMProjForModel parses the model name and checks if an mmproj file exists.
@@ -176,6 +221,11 @@ func hasStartupError(logFile string) bool {
 			return true
 		}
 		if strings.Contains(line, "could not load model") {
+			return true
+		}
+		if strings.Contains(line, "error: invalid argument") ||
+			strings.Contains(line, "error while handling argument") ||
+			strings.Contains(line, "exiting due to") {
 			return true
 		}
 	}

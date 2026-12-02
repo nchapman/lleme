@@ -39,20 +39,33 @@ func (s BackendStatus) String() string {
 // Fields mutated after publication (Process, logWriter, Status, ...) are
 // accessed under b.mu via accessor methods.
 type Backend struct {
-	mu           sync.RWMutex
-	ModelName    string         // Full model reference: "bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M"
-	ModelPath    string         // Absolute path to the model (file for single GGUF, directory for split GGUF)
-	Runtime      Runtime        // Strategy for starting/health-checking this backend (exposes Kind())
-	Port         int            // Port this backend is listening on
-	Process      *os.Process    // The backend server process
-	logWriter    io.WriteCloser // Log file writer for this backend
-	LastActivity time.Time      // Last time a request was made to this backend
-	StartedAt    time.Time      // When this backend was started
-	Status       BackendStatus  // Current status
-	ReadyChan    chan struct{}  // Closed when backend is ready (for request coalescing)
-	readyOnce    sync.Once      // Ensures ReadyChan is closed exactly once
-	Options      map[string]any // Runtime options passed at load time (override config)
-	inFlight     int            // In-flight request count; prevents idle/LRU eviction while > 0
+	mu              sync.RWMutex
+	ModelName       string         // Full model reference: "bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M"
+	ModelPath       string         // Absolute path to the model (file for single GGUF, directory for split GGUF)
+	Runtime         Runtime        // Strategy for starting/health-checking this backend (exposes Kind())
+	Port            int            // Port this backend is listening on
+	Process         *os.Process    // The backend server process
+	logWriter       io.WriteCloser // Log file writer for this backend
+	LastActivity    time.Time      // Last time a request was made to this backend
+	StartedAt       time.Time      // When this backend was started
+	Status          BackendStatus  // Current status
+	ReadyChan       chan struct{}  // Closed when backend is ready (for request coalescing)
+	readyOnce       sync.Once      // Ensures ReadyChan is closed exactly once
+	exitChan        chan struct{}  // Closed when the spawned process exits (reaped once by startBackend)
+	Options         map[string]any // Runtime options passed at load time (override config)
+	inFlight        int            // In-flight request count; prevents idle/LRU eviction while > 0
+	portReleaseOnce sync.Once      // Ensures the port reservation is released exactly once across racing cleanup paths
+	stoppedChan     chan struct{}  // Closed when shutdown/cleanup completes; concurrent loads wait on it
+	stopOnce        sync.Once      // Ensures stoppedChan is closed exactly once
+}
+
+// CloseStoppedChan signals waiters that the backend has finished stopping.
+func (b *Backend) CloseStoppedChan() {
+	b.stopOnce.Do(func() {
+		if b.stoppedChan != nil {
+			close(b.stoppedChan)
+		}
+	})
 }
 
 // CloseReadyChan safely closes the ReadyChan exactly once
@@ -161,6 +174,21 @@ func (b *Backend) SetProcess(p *os.Process) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.Process = p
+}
+
+// SetExitChan assigns the channel closed when the backend process exits.
+func (b *Backend) SetExitChan(ch chan struct{}) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.exitChan = ch
+}
+
+// ExitChan returns the channel closed when the backend process exits, or nil
+// if the backend was not started through startBackend.
+func (b *Backend) ExitChan() <-chan struct{} {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.exitChan
 }
 
 // Config holds proxy configuration

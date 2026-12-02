@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -217,6 +218,19 @@ func TestOpenAIEndpointReturnsOpenAIErrors(t *testing.T) {
 	}
 	if resp.Error.Type != "invalid_request" {
 		t.Errorf("expected OpenAI error type 'invalid_request', got '%s'", resp.Error.Type)
+	}
+}
+
+// TestHandleModelErrorBusy verifies that a busy backend maps to 503 so
+// clients retry instead of seeing a generic 500.
+func TestHandleModelErrorBusy(t *testing.T) {
+	s := &Server{}
+	w := httptest.NewRecorder()
+
+	s.handleModelError(w, fmt.Errorf("%w: cannot reload testuser/alpha", ErrBackendBusy))
+
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", w.Code, http.StatusServiceUnavailable)
 	}
 }
 

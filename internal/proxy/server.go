@@ -377,12 +377,14 @@ func copyResponseHeaders(w http.ResponseWriter, resp *http.Response, streaming b
 
 // handleCompletions proxies completion requests to the appropriate backend
 func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
-	s.proxyToBackend(w, r, "/v1/completions")
+	s.proxyToBackend(w, r, "/v1/completions", nil, false)
 }
 
-// handleEmbeddings proxies embedding requests to the appropriate backend
+// handleEmbeddings proxies embedding requests to the appropriate backend,
+// requesting --embeddings on demand so chat models don't incur embedding-mode
+// batch limits and extra output buffer allocations.
 func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
-	s.proxyToBackend(w, r, "/v1/embeddings")
+	s.proxyToBackend(w, r, "/v1/embeddings", map[string]any{"embeddings": true}, true)
 }
 
 // handleAnthropicMessages translates an Anthropic /v1/messages request into
@@ -602,8 +604,10 @@ func (s *Server) writeAnthropicTranslationError(w http.ResponseWriter, requestID
 }
 
 // proxyToBackend handles the common logic of extracting model and proxying
-// an OpenAI-style request verbatim to the resolved backend.
-func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path string) {
+// an OpenAI-style request verbatim to the resolved backend. When additive is
+// true, options are merged over the model's current load options on reload
+// instead of replacing them.
+func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path string, options map[string]any, additive bool) {
 	body, ok := s.readOpenAIBody(w, r)
 	if !ok {
 		return
@@ -613,9 +617,13 @@ func (s *Server) proxyToBackend(w http.ResponseWriter, r *http.Request, path str
 		return
 	}
 
-	// Get or load the backend (no options override for chat endpoint).
-	// GetOrLoadBackend reserves the backend via AcquireRequest; we release on return.
-	backend, err := s.manager.GetOrLoadBackend(modelName, nil)
+	// Get or load the backend.
+	// The load call reserves the backend via AcquireRequest; we release on return.
+	load := s.manager.GetOrLoadBackend
+	if additive {
+		load = s.manager.GetOrLoadBackendWithOverrides
+	}
+	backend, err := load(modelName, options)
 	if err != nil {
 		s.handleModelError(w, err)
 		return
@@ -848,6 +856,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // handleModelError converts model errors to appropriate HTTP responses
 func (s *Server) handleModelError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrBackendBusy) {
+		s.writeError(w, http.StatusServiceUnavailable, "server_error", err.Error())
+		return
+	}
 	switch e := err.(type) {
 	case *AmbiguousModelError:
 		msg := fmt.Sprintf("Ambiguous model name '%s'. Matches: %s",

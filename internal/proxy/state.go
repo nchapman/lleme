@@ -175,17 +175,20 @@ func isKnownBackendProcess(pid int) bool {
 	return cmdlineMatchesBackend(string(output))
 }
 
-// cmdlineMatchesBackend checks whether the given process command name
-// belongs to one of our backends. `ps -o comm=` returns the executable's
-// basename, so exact-match is sufficient and safest: a reused PID whose
-// new process merely contains `llama-server` as a substring (wrapper
-// scripts, user binaries like `MyLlamaServerTool`) won't be misidentified
-// as ours. We always exec our own binary directly via llama.ServerPath(),
-// so comm is always one of these exact values. "SwiftLM" no longer has a
+// cmdlineMatchesBackend checks whether the given `ps -o comm=` output
+// belongs to one of our backends. On Linux `comm=` returns the basename; on
+// macOS it returns the full executable path (e.g.
+// "/Users/.../.lleme/bin/llama-current/llama-server"). Taking filepath.Base
+// handles both platforms while still requiring an exact executable-name
+// match so a reused PID whose new process merely contains `llama-server` as
+// a substring won't be misidentified as ours. "SwiftLM" no longer has a
 // spawn path — it exists to reap orphans left by SwiftLM-era proxies.
 func cmdlineMatchesBackend(cmdline string) bool {
-	comm := strings.TrimSpace(cmdline)
-	switch comm {
+	trimmed := strings.TrimSpace(cmdline)
+	if trimmed == "" {
+		return false
+	}
+	switch filepath.Base(trimmed) {
 	case "llama-server", "llama_server", "SwiftLM":
 		return true
 	}
