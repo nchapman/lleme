@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -39,13 +41,40 @@ func runFakeBackendProcess(addr string) {
 		w.WriteHeader(http.StatusOK)
 	})
 	// Minimal OpenAI-compatible completion the proxy can pass through and
-	// the Anthropic translator can convert back.
+	// the Anthropic translator can convert back. A "slow":true marker holds
+	// the request open so tests can exercise in-flight behavior.
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if slow, _ := req["slow"].(bool); slow {
+			time.Sleep(2 * time.Second)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"id":"chatcmpl-fake","object":"chat.completion","created":1700000000,"model":"fake",`+
 			`"choices":[{"index":0,"message":{"role":"assistant","content":"hello from fake backend"},"finish_reason":"stop"}],`+
 			`"usage":{"prompt_tokens":4,"completion_tokens":5,"total_tokens":9}}`)
 	})
+	mux.HandleFunc("/v1/completions", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"cmpl-fake","object":"text_completion","created":1700000000,"model":"fake",`+
+			`"choices":[{"index":0,"text":"hello from fake backend","finish_reason":"stop"}],`+
+			`"usage":{"prompt_tokens":2,"completion_tokens":5,"total_tokens":7}}`)
+	})
+	// Like llama-server, the embeddings endpoint only exists when the
+	// process was launched with --embeddings, so a 200 through the proxy
+	// proves the on-demand flag reached BuildArgs.
+	for _, arg := range os.Args {
+		if arg == "--embeddings" {
+			mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"object":"list","model":"fake",`+
+					`"data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3]}],`+
+					`"usage":{"prompt_tokens":2,"total_tokens":2}}`)
+			})
+			break
+		}
+	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		// Manager treats an unbindable port as a startup failure.
@@ -77,7 +106,11 @@ func (fakeRuntime) BinaryPath() string {
 }
 
 func (fakeRuntime) BuildArgs(b *Backend, host string) []string {
-	return []string{fakeBackendFlag, net.JoinHostPort(host, strconv.Itoa(b.Port))}
+	args := []string{fakeBackendFlag, net.JoinHostPort(host, strconv.Itoa(b.Port))}
+	if b.Options["embeddings"] == true {
+		args = append(args, "--embeddings")
+	}
+	return args
 }
 
 func (fakeRuntime) HealthURL(host string, port int) string {
@@ -127,6 +160,14 @@ func mustLoad(t *testing.T, m *ModelManager, query string, options map[string]an
 		t.Fatalf("GetOrLoadBackend(%q): %v", query, err)
 	}
 	return b
+}
+
+// backendSnapshot returns the registered backend regardless of status,
+// unlike GetBackend which only exposes ready backends.
+func backendSnapshot(m *ModelManager, name string) *Backend {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.backends[name]
 }
 
 func processAlive(pid int) bool {
@@ -330,6 +371,122 @@ func TestShutdownDoesNotClobberReplacement(t *testing.T) {
 				t.Error("shutdown leaked the stopped backend's port")
 			}
 		})
+	}
+}
+
+func TestHandoffReloadBlockedByInFlight(t *testing.T) {
+	m := newLifecycleManager(t, 3)
+	t.Cleanup(func() { _ = m.StopAllBackends() })
+
+	type loadResult struct {
+		b   *Backend
+		err error
+	}
+	load := func(ctxSize int) <-chan loadResult {
+		ch := make(chan loadResult, 1)
+		go func() {
+			b, err := m.GetOrLoadBackend("testuser/alpha", map[string]any{"ctx-size": ctxSize})
+			ch <- loadResult{b, err}
+		}()
+		return ch
+	}
+	wait := func(ch <-chan loadResult) loadResult {
+		t.Helper()
+		select {
+		case r := <-ch:
+			return r
+		case <-time.After(20 * time.Second):
+			t.Fatal("concurrent load never returned")
+			return loadResult{}
+		}
+	}
+
+	first := load(100)
+	// Catch the load mid-startup so the second request takes the
+	// BackendStarting handoff path into finalizeReadyBackend.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		b := backendSnapshot(m, "testuser/alpha:Q4_K_M")
+		if b != nil && b.GetStatus() == BackendStarting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("backend never observed in starting state")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	second := load(200)
+
+	r1, r2 := wait(first), wait(second)
+	// Conflicting significant options: one request wins and holds the
+	// reservation; the other must get ErrBackendBusy, never a killed backend.
+	busy := 0
+	var winner *Backend
+	for _, r := range []loadResult{r1, r2} {
+		switch {
+		case r.err == nil:
+			winner = r.b
+		case errors.Is(r.err, ErrBackendBusy):
+			busy++
+		default:
+			t.Fatalf("unexpected load error: %v", r.err)
+		}
+	}
+	if busy != 1 || winner == nil {
+		t.Fatalf("want one winner and one busy error, got winner=%v busy=%d (%v / %v)", winner != nil, busy, r1.err, r2.err)
+	}
+	if winner.GetStatus() != BackendReady || !processAlive(winner.PID()) {
+		t.Fatal("winning backend was torn down")
+	}
+	winner.ReleaseRequest()
+}
+
+func TestLoadWaitsForStoppingBackend(t *testing.T) {
+	m := newLifecycleManager(t, 3)
+	t.Cleanup(func() { _ = m.StopAllBackends() })
+
+	b1 := mustLoad(t, m, "testuser/alpha", nil)
+	b1.ReleaseRequest()
+	name := b1.ModelName
+	// Ensure b1's process dies even if the test fails before shutting it down.
+	t.Cleanup(func() { _ = m.shutdownBackend(name, b1) })
+	b1.SetStatus(BackendStopping)
+
+	type loadResult struct {
+		b   *Backend
+		err error
+	}
+	done := make(chan loadResult, 1)
+	go func() {
+		b, err := m.GetOrLoadBackend("testuser/alpha", nil)
+		done <- loadResult{b, err}
+	}()
+
+	// A load arriving mid-stop must wait for the stop to finish, not
+	// clobber the entry with a second backend for the same model.
+	select {
+	case <-done:
+		t.Fatal("load proceeded while the backend was stopping")
+	case <-time.After(200 * time.Millisecond):
+	}
+	if b := backendSnapshot(m, name); b != b1 {
+		t.Fatal("stopping backend's entry was clobbered by a concurrent load")
+	}
+
+	if err := m.shutdownBackend(name, b1); err != nil {
+		t.Fatalf("shutdownBackend: %v", err)
+	}
+	select {
+	case r := <-done:
+		if r.err != nil {
+			t.Fatalf("load after stop: %v", r.err)
+		}
+		if r.b == b1 {
+			t.Error("waiter received the stopped backend")
+		}
+		r.b.ReleaseRequest()
+	case <-time.After(20 * time.Second):
+		t.Fatal("waiter never woke after stop completed")
 	}
 }
 

@@ -160,6 +160,15 @@ func (m *ModelManager) getOrLoadBackend(modelQuery string, options map[string]an
 				return nil, fmt.Errorf("backend failed to start")
 			}
 			return m.finalizeReadyBackend(modelQuery, modelName, backend, options, additive)
+		case BackendStopping:
+			// A stop is in progress - wait for it to finish, then retry so
+			// we never clobber the entry with a second backend for the model.
+			stoppedChan := backend.stoppedChan
+			m.mu.Unlock()
+			if stoppedChan != nil {
+				<-stoppedChan
+			}
+			return m.getOrLoadBackend(modelQuery, options, additive)
 		}
 	}
 
@@ -208,6 +217,7 @@ func (m *ModelManager) getOrLoadBackend(modelQuery string, options map[string]an
 		StartedAt:    time.Now(),
 		LastActivity: time.Now(),
 		ReadyChan:    make(chan struct{}),
+		stoppedChan:  make(chan struct{}),
 		Options:      options,
 	}
 	m.backends[modelName] = backend
@@ -394,6 +404,7 @@ func (m *ModelManager) shutdownBackend(modelName string, backend *Backend) error
 	}
 	callback := m.onStateChange
 	m.mu.Unlock()
+	backend.CloseStoppedChan()
 
 	// Notify state change for persistence
 	if callback != nil {
@@ -542,6 +553,7 @@ func (m *ModelManager) cleanupFailedBackend(backend *Backend) {
 		callback = m.onStateChange
 	}
 	m.mu.Unlock()
+	backend.CloseStoppedChan()
 	if callback != nil {
 		callback()
 	}

@@ -16,6 +16,13 @@ import (
 // newTestServer builds a full proxy Server (real mux, real manager) backed
 // by the fake backend runtime, served via httptest.
 func newTestServer(t *testing.T) *httptest.Server {
+	ts, _ := newTestServerWithManager(t)
+	return ts
+}
+
+// newTestServerWithManager also exposes the manager so tests can observe
+// backend state (e.g. in-flight counts) while driving the HTTP surface.
+func newTestServerWithManager(t *testing.T) (*httptest.Server, *ModelManager) {
 	t.Helper()
 	m := newLifecycleManager(t, 3)
 
@@ -35,6 +42,8 @@ func newTestServer(t *testing.T) *httptest.Server {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", s.handleChatCompletions)
+	mux.HandleFunc("/v1/completions", s.handleCompletions)
+	mux.HandleFunc("/v1/embeddings", s.handleEmbeddings)
 	mux.HandleFunc("/v1/messages", s.handleAnthropicMessages)
 	mux.HandleFunc("/v1/models", s.handleModels)
 	mux.HandleFunc("/health", s.handleHealth)
@@ -46,7 +55,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 		ts.Close()
 		_ = m.StopAllBackends()
 	})
-	return ts
+	return ts, m
 }
 
 func postJSON(t *testing.T, url, body string) (*http.Response, string) {
@@ -73,6 +82,109 @@ func TestProxyChatCompletionsEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(body, "hello from fake backend") {
 		t.Errorf("response did not pass through the backend: %s", body)
+	}
+}
+
+func TestProxyCompletionsEndToEnd(t *testing.T) {
+	ts := newTestServer(t)
+
+	resp, body := postJSON(t, ts.URL+"/v1/completions",
+		`{"model":"testuser/alpha","prompt":"hi"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "hello from fake backend") {
+		t.Errorf("response did not pass through the backend: %s", body)
+	}
+}
+
+func TestProxyEmbeddingsEndToEnd(t *testing.T) {
+	ts := newTestServer(t)
+
+	resp, body := postJSON(t, ts.URL+"/v1/chat/completions",
+		`{"model":"testuser/alpha","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("warm-up: %d %s", resp.StatusCode, body)
+	}
+
+	// The fake backend only serves /v1/embeddings when launched with
+	// --embeddings, so a 200 proves the additive override reached BuildArgs
+	// and reloaded the chat backend in embeddings mode.
+	resp, body = postJSON(t, ts.URL+"/v1/embeddings", `{"model":"testuser/alpha","input":"hi"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("embeddings: %d %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `"embedding"`) {
+		t.Errorf("embeddings response missing data: %s", body)
+	}
+
+	// Chat keeps working on the embeddings-mode backend, and repeated
+	// embeddings requests reuse it instead of reloading.
+	resp, body = postJSON(t, ts.URL+"/v1/chat/completions",
+		`{"model":"testuser/alpha","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat after embeddings: %d %s", resp.StatusCode, body)
+	}
+	resp, body = postJSON(t, ts.URL+"/v1/embeddings", `{"model":"testuser/alpha","input":"hi"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second embeddings: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestProxyEmbeddingsBusyReturns503(t *testing.T) {
+	ts, m := newTestServerWithManager(t)
+
+	resp, body := postJSON(t, ts.URL+"/v1/chat/completions",
+		`{"model":"testuser/alpha","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("warm-up: %d %s", resp.StatusCode, body)
+	}
+
+	// Hold a chat request in-flight inside the fake backend.
+	slowDone := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(ts.URL+"/v1/chat/completions", "application/json",
+			strings.NewReader(`{"model":"testuser/alpha","slow":true,"messages":[{"role":"user","content":"hi"}]}`))
+		if err != nil {
+			slowDone <- err
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		slowDone <- nil
+	}()
+
+	name := "testuser/alpha:Q4_K_M"
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if b := backendSnapshot(m, name); b != nil && b.InFlight() > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("slow request never became in-flight")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	resp, body = postJSON(t, ts.URL+"/v1/embeddings", `{"model":"testuser/alpha","input":"hi"}`)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("embeddings while busy: status = %d, want 503, body = %s", resp.StatusCode, body)
+	}
+	var errResp OpenAIError
+	if err := json.Unmarshal([]byte(body), &errResp); err != nil {
+		t.Fatalf("error body not OpenAI-shaped: %v (%s)", err, body)
+	}
+	if !strings.Contains(errResp.Error.Message, "busy") {
+		t.Errorf("error message missing busy context: %s", body)
+	}
+
+	// Once the chat request finishes, the embeddings reload proceeds.
+	if err := <-slowDone; err != nil {
+		t.Fatalf("slow chat request: %v", err)
+	}
+	resp, body = postJSON(t, ts.URL+"/v1/embeddings", `{"model":"testuser/alpha","input":"hi"}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("embeddings after idle: %d %s", resp.StatusCode, body)
 	}
 }
 

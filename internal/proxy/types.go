@@ -55,6 +55,17 @@ type Backend struct {
 	Options         map[string]any // Runtime options passed at load time (override config)
 	inFlight        int            // In-flight request count; prevents idle/LRU eviction while > 0
 	portReleaseOnce sync.Once      // Ensures the port reservation is released exactly once across racing cleanup paths
+	stoppedChan     chan struct{}  // Closed when shutdown/cleanup completes; concurrent loads wait on it
+	stopOnce        sync.Once      // Ensures stoppedChan is closed exactly once
+}
+
+// CloseStoppedChan signals waiters that the backend has finished stopping.
+func (b *Backend) CloseStoppedChan() {
+	b.stopOnce.Do(func() {
+		if b.stoppedChan != nil {
+			close(b.stoppedChan)
+		}
+	})
 }
 
 // CloseReadyChan safely closes the ReadyChan exactly once
